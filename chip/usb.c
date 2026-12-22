@@ -1111,6 +1111,17 @@ static void ota_frame_done(void)
 }
 #endif
 
+/* the polls (ep1_tx calls) a MIDI packet may wait in the IN FIFO before the host counts as not reading (50 ms at the
+ * poll's 2 kHz). macOS polls the MIDI IN endpoint only while an app has the port open: without a reader, notes and clock
+ * filled the queues and came out later as a stale burst. Past it the FIFO is flushed and what waits is dropped (as a bus
+ * reset does), and it stays so (tx_deaf: dropped at each poll) until the host takes a packet again: the next one queued
+ * is tried (and flushed after another stall if it is not taken), so a host that starts reading gets only fresh ones.
+ * A caller that polls more often says how many make 50 ms. (As sent to felucca-bsp, 2026-11-13.) */
+#ifndef FELUCCA_MIDI_TX_STALL_POLLS
+#define FELUCCA_MIDI_TX_STALL_POLLS 100u
+#endif
+static uint32_t tx_wait;
+static uint8_t tx_deaf, tx_tried;                       /* nobody reading; a packet sent since the last flush */
 static void ep1_tx(void)
 {
     uint32_t csr, n = 0;
@@ -1126,8 +1137,27 @@ static void ep1_tx(void)
 #endif
     sie_wr(S_INDEX, 1);
     csr = sie_rd(S_TXCSR1);
-    if (csr & 0x01u)
-        return;                                         /* previous packet still pending */
+    if (csr & 0x01u) {                                  /* previous packet still pending */
+        if (tx_wait < FELUCCA_MIDI_TX_STALL_POLLS)
+            tx_wait++;
+        else {                                          /* nobody reads: the packet in the FIFO too (MUSB FlushFIFO) */
+            sie_wr(S_TXCSR1, csr | 0x08u);
+            tx_wait = 0;
+            tx_deaf = 1;
+            tx_tried = 0;
+        }
+        if (tx_deaf) {                                  /* drop what waits (as a bus reset does): no stale burst later */
+            mo_r = mo_w;
+#if FELUCCA_OTA
+            if (!sx_busy)
+                so_r = so_w;
+#endif
+        }
+        return;
+    }
+    if (tx_deaf && tx_tried)                            /* the host took the packet tried since the flush: it reads */
+        tx_deaf = 0;
+    tx_wait = 0;
     if (csr & 0x80u)
         sie_wr(S_TXCSR1, csr & ~0x80u);
 #if FELUCCA_OTA
@@ -1188,6 +1218,7 @@ static void ep1_tx(void)
     fm1_usb_ep_send(1, ep1tx, n);
     sie_wr(S_TXCSR1, sie_rd(S_TXCSR1) | 0x01u);
     usb.tx_pkts++;
+    tx_tried = 1;
 }
 
 #if FELUCCA_CDC
@@ -1279,8 +1310,28 @@ static inline int32_t uac_s16(int32_t v)
 {
     return v > 32767 ? 32767 : v < -32768 ? -32768 : v;
 }
-/* a sample as the I2S takes it (24-bit, fm1_audio.h) to 16 bits, rounded */
-static inline int32_t uac_in16(int32_t v) { return uac_s16((v + 128) >> 8); }
+/* a sample as the app renders it (24-bit left-justified, its ceiling 2^22: Kreisel's k_audio_render_s32, the codec's level) to
+ * 16 bits: >> 7, the ceiling at full scale (it was >> 8: the USB 6 dB low, 15 bits used), with TPDF dither at the 16-bit step
+ * (two 7-bit uniforms' sum: -1 .. +1 step, triangular) and rounding. A block of zeros stays zeros (uac_tap: digital silence
+ * when stopped). Kreisel, 2026-11-26 (the DSP brush-up, area A) */
+static uint32_t uac_dith = 0x2545F491u;
+static inline uint32_t uac_rand(void)
+{
+    uint32_t x = uac_dith;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return uac_dith = x;
+}
+static inline int32_t uac_in16(int32_t v, uint32_t r)   /* r: 14 random bits */
+{
+    const int32_t d = (int32_t)(r & 127u) + (int32_t)(r >> 7 & 127u) - 127;
+    return uac_s16((v + d + 64) >> 7);
+}
+static inline uint32_t uac_any(const int32_t *out, uint32_t n)   /* a block with any sound (else zeros, undithered) */
+{
+    uint32_t i, a = 0;
+    for (i = 0; i < 2u * n; i++) a |= (uint32_t)out[i];
+    return a;
+}
 
 #if FELUCCA_UAC_48K
 /* 44.1 -> 48 kHz (x 160 / 147), one block: each input frame enters the history, then the 1 or 2 output
@@ -1288,14 +1339,15 @@ static inline int32_t uac_in16(int32_t v) { return uac_s16((v + 128) >> 8); }
  * phase ph (or of 159 - ph backwards: the prototype is symmetric), Q30 into 64-bit sums. */
 static __attribute__((noinline)) void uac_tap48(const int32_t *out, uint32_t n)
 {
-    uint32_t w = ua_w, i, j, k = 0, h = rs.w, ph = rs.ph;
+    uint32_t w = ua_w, i, j, k = 0, h = rs.w, ph = rs.ph, any;
     if (UA_N - (w - ua_r) < n + n / 8u + 2u) {         /* nobody reads: drop the block (<= n * 160 / 147 + 1) */
         uac.overruns++;
         return;
     }
+    any = uac_any(out, n);
     for (i = 0; i < n; i++) {
-        uint32_t s = h & (RS_H - 1u);
-        int16_t l = (int16_t)uac_in16(out[2u * i]), r = (int16_t)uac_in16(out[2u * i + 1u]);
+        uint32_t s = h & (RS_H - 1u), q = any ? uac_rand() : 0u;
+        int16_t l = any ? (int16_t)uac_in16(out[2u * i], q) : 0, r = any ? (int16_t)uac_in16(out[2u * i + 1u], q >> 14) : 0;
         rs.l[s] = rs.l[s + RS_H] = l;
         rs.r[s] = rs.r[s + RS_H] = r;
         h++;
@@ -1368,9 +1420,15 @@ static __attribute__((noinline)) void uac_tap(const int32_t *out, uint32_t n)   
         (void)out;
     }
 #else
-    for (i = 0; i < n; i++)
-        ua_ring[(w + i) & (UA_N - 1u)] = (uint32_t)(uint16_t)uac_in16(out[2u * i]) |
-                                         (uint32_t)(uint16_t)uac_in16(out[2u * i + 1u]) << 16;
+    if (!uac_any(out, n))
+        for (i = 0; i < n; i++)
+            ua_ring[(w + i) & (UA_N - 1u)] = 0;
+    else
+        for (i = 0; i < n; i++) {
+            const uint32_t q = uac_rand();
+            ua_ring[(w + i) & (UA_N - 1u)] = (uint32_t)(uint16_t)uac_in16(out[2u * i], q) |
+                                             (uint32_t)(uint16_t)uac_in16(out[2u * i + 1u], q >> 14) << 16;
+        }
 #endif
     RING_PUBLISH();
     ua_w = w + n;

@@ -28,12 +28,14 @@
  *   ldr_record_clear()    forget the RAM update record
  *   ldr_progress(done, total)  both passes on one scale: the check (2b, flash.bin) then the write (3, the app area)
  * plus the ota.c hooks (frames, time, idle). */
+#ifndef LDR_APP_LO                              /* (a board's own map: boards/smk37/smk37_map.h) */
 #define LDR_APP_LO 0x4000u
 #define LDR_APP_HI 0x93000u
 #define LDR_REC_LO 0x93000u                     /* update records live above the app ... */
 #define LDR_REC_HI 0xFC000u                     /* ... and below Felucca's globals (Felucca's records: 0xE4F00, */
 #define LDR_DATA_LO 0x97000u                    /* the stock firmware's: 0xE8F00), never in Felucca's store, whose */
 #define LDR_DATA_HI 0xE0000u                    /* bytes (user samples) the host writes */
+#endif
 #define LDR_NSEC ((LDR_APP_HI - LDR_APP_LO) >> 12)
 #define LDR_FL_MAX 0x100000u                    /* flash.bin: at most the 1 MiB part */
 
@@ -113,6 +115,14 @@ static int ldr_session(void)
     static uint16_t sc[LDR_NSEC];
     uint32_t i, k, fl_off, fl_size, ota_off, ota_len, key, s, want = ~0u, done = 0;   /* (no CRC16: no flash.bin entry) */
     int rc;
+#ifdef LDR_BOOT_CHECK
+    {   /* 0. the firmware's own condition on the boot area (LDR_BOOT_CHECK): refused before anything is read or written */
+        BootInfo bi;
+        boot_inspect(&bi);
+        if (bi.verdict != BOOT_OK)
+            return -50 - (int)bi.verdict;
+    }
+#endif
     /* 1. UFW header + entry list (ota.c; it leaves the entries decoded in hdr) */
     if ((rc = ota_ufw(hdr, &fl_off, &fl_size, &ota_off, &ota_len)) != 0)
         return rc;

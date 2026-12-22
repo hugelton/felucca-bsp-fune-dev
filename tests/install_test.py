@@ -140,9 +140,9 @@ class FakeFM1:
 
 # ----------------------------------------------------------------- helpers ---
 
-def package(product="FM-1_900", marker=True, size=0x2000):
-    raw = bytearray((i * 7) & 0xFF for i in range(size + I.BLOCKS))
-    for i in range(I.BLOCKS):
+def package(product="FM-1_900", marker=True, size=0x2000, blocks=I.BLOCKS):
+    raw = bytearray((i * 7) & 0xFF for i in range(size + blocks))
+    for i in range(blocks):
         raw[i * I.BLK + I.KEEP] = (ord(product[i]) + i + 1) & 0xFF if i < len(product) else 0x7D
     raw[0x1800:0x1800 + 16] = I.LOADER_MARK if marker else bytes(16)
     return bytes(raw)
@@ -178,6 +178,12 @@ def wire():
        and ~sum(u[6:17]) & 0xFF == u[17], "response: header, address, data, checksum")
     raw = package("FM-1_906")
     ok(I.product_of(raw) == "FM-1_906" and len(I.logical_image(raw)) == len(raw) - 20, "product_of / logical_image (synthetic)")
+    smk = package("SMK-37 Pro_913", blocks=I.BLOCKS_LONG)   # the SMK-37's 36 blocks (fm1pkg.py --board smk37)
+    ok(I.product_of(smk) == "SMK-37 Pro_913" and len(I.logical_image(smk)) == len(smk) - 36 and
+       I.logical_image(smk)[:0x2F * 36] == bytes(b for i in range(36) for b in smk[i * 0x30:i * 0x30 + 0x2F]),
+       "product_of / logical_image (36 blocks, synthetic)")
+    ok(I.blocks_of(raw) == 20 and I.model_of("SMK-37 Pro_913") != I.model_of("FM-1_900") and
+       I.model_of("ota-SMK-37 Pro_913") == "SMK-37 Pro" and I.PORT_RE.search("SMK-37 Pro MIDI"), "an SMK-37 is its own model")
 
 
 def installs():

@@ -20,7 +20,12 @@ The three SDK files (uboot.boot, cfg_tool.bin, eq_cfg_hw.bin) are Apache-2.0, no
 ship LICENSES/Apache-2.0.txt with every package (LICENSING.md; make_site.py and
 build.py --release do).
 
-  fm1pkg.py APP.bin OTA.bin OUT.fwsc [--product FM-1_9XY] [--key 0x980F]
+  fm1pkg.py APP.bin OTA.bin OUT.fwsc [--product FM-1_9XY] [--key 0x980F] [--board fm1|smk37]
+
+--board smk37: the M-VAVE SMK-37 Pro / Elite (the FM-1's chip, another panel): its app area (PRCT 0x9D000), its
+region descriptors (VM, BTIF, USRTRIM, USRFLASH, USR) with the stock flags, and the stock V016 container's 36
+interleave blocks. Facts from fm1-to-smk37 docs/01-hardware.md section 2 and docs/02-update-and-recovery.md
+section 2 (https://github.com/genkigenki/fm1-to-smk37, CC BY-NC 4.0: facts only).
 """
 import argparse
 import os
@@ -35,6 +40,22 @@ KEY = 0x980F
 FLASH_HDR = bytes.fromhex("20022f104cc900f00f001010a4ff4e5d0b41e0cd781dc856417fb367cf9f")
 UFW_CHIP = b"AC791N"
 SDK = None
+# each board: the app area's size (PRCT, and flash.bin's), its region descriptors (offset, size, flags, resvd, index, name: 16
+# raw bytes, the SDK packer's trailing fields, or a plain name), the package's interleave blocks
+BOARDS = {
+    "fm1": (FLASH_SIZE, [
+        (0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),
+        (0, FLASH_SIZE, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),
+        (0xE9000, 0x1000, 0x92, 0x80, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),
+        (0xEA000, 0x12000, 0x92, 0x81, 1, "USR")], 20),
+    "smk37": (0x9D000, [
+        (0x9D000, 0x23000, 0x12, 0x81, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),
+        (0, 0x9D000, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),
+        (0xC0000, 0x1000, 0x92, 0x82, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),
+        (0xC1000, 0x1000, 0x92, 0x81, 0, "USRTRIM"),
+        (0xC2000, 0x29000, 0x92, 0x81, 0, "USRFLASH"),
+        (0xF4000, 0xA000, 0x92, 0x81, 1, "USR")], 36),
+}
 
 
 def _crc_table():
@@ -104,12 +125,13 @@ def sdk_file(rel):
         raise SystemExit(f"fm1pkg: {path}: {e.strerror}. Set AC79_SDK to a JieLi AC79 SDK checkout.")
 
 
-def flash_image(app, key):
+def flash_image(app, key, board="fm1"):
     spl = sdk_file("uboot.boot")                         # SDK SPL, BANKCB-encoded as in the SDK
     cfg_tool = sdk_file("cfg_tool.bin")
     eq = sdk_file("cfg/eq_cfg_hw.bin")
     isd = key_blob(key) + b"[FELUCCA]\r\n"
-    f = bytearray(b"\xFF" * FLASH_SIZE)
+    size, regions, _ = BOARDS[board]
+    f = bytearray(b"\xFF" * size)
     # ---- head
     spl_off = 0xA0
     isd_off = spl_off + len(spl)
@@ -134,12 +156,9 @@ def flash_image(app, key):
     area[0x120:0x120 + APP_SLOT] = app
     area[0x120 + APP_SLOT:blk] = cfg_tool
     ents = [entry(crc16(app), 0x120, APP_SLOT, 0x82, 0xFF, 0, "app.bin"),
-            entry(crc16(cfg_tool), 0x120 + APP_SLOT, len(cfg_tool), 0x82, 0xFF, 0, "cfg_tool.bin"),
-            # region descriptors; the bytes after the names are SDK packer fields (VM size, "CODE", "AUTO")
-            entry(0xFFFF, 0x93000, 352256, 0x12, 0x80, 0, bytes.fromhex("564d00ffffffffffffffffff00800000")),
-            entry(0xFFFF, 0, FLASH_SIZE, 0x92, 0x82, 0, bytes.fromhex("5052435400ffffffffffffff434f4445")),
-            entry(0xFFFF, 0xE9000, 0x1000, 0x92, 0x80, 0, bytes.fromhex("4254494600ffffffffffffff4155544f")),
-            entry(0xFFFF, 0xEA000, 0x12000, 0x92, 0x81, 1, "USR")]
+            entry(crc16(cfg_tool), 0x120 + APP_SLOT, len(cfg_tool), 0x82, 0xFF, 0, "cfg_tool.bin")]
+    # region descriptors; the bytes after the names are SDK packer fields (VM size, "CODE", "AUTO")
+    ents += [entry(0xFFFF, o, n, fl, rs, ix, nm) for o, n, fl, rs, ix, nm in regions]
     area[32:32 + len(b"".join(ents))] = b"".join(ents)
     area[0:32] = entry(crc16(area[32:blk]), 0x02000120, blk, 0x83, 0xFF, 0, "app_area_head")
     # nested cfg directory right after the block: SDK default EQ table
@@ -152,7 +171,7 @@ def flash_image(app, key):
     return bytes(f)
 
 
-def ufw(flash, ota, product):
+def ufw(flash, ota, product, blocks=20):
     files = [(0, "flash.bin", flash), (100, "ota.bin", ota)]
     off, ents, data = 0x400, [], bytearray()
     for i, (typ, name, d) in enumerate(files):
@@ -180,15 +199,15 @@ def ufw(flash, ota, product):
     logical[0x40:0x40 + len(lst)] = lst
     for e, o, d in ents:
         logical[o:o + len(d)] = d
-    # .fwsc: one marker byte after each of the first 20 0x2F-byte blocks (the identity)
-    if len(product) > 20 or any((ord(c) + i + 1) & 0xFF == 0x7D for i, c in enumerate(product)):
-        raise SystemExit(f"product {product!r}: at most 20 characters, none encoding to the unused marker")
+    # .fwsc: one marker byte after each of the first `blocks` 0x2F-byte blocks (the identity)
+    if len(product) > blocks or any((ord(c) + i + 1) & 0xFF == 0x7D for i, c in enumerate(product)):
+        raise SystemExit(f"product {product!r}: at most {blocks} characters, none encoding to the unused marker")
     raw = bytearray()
-    for i in range(20):
+    for i in range(blocks):
         ch = product[i] if i < len(product) else None
         m = (ord(ch) + i + 1) & 0xFF if ch else 0x7D
         raw += logical[i * 0x2F:(i + 1) * 0x2F] + bytes([m])
-    raw += logical[20 * 0x2F:]
+    raw += logical[blocks * 0x2F:]
     return bytes(raw)
 
 
@@ -200,10 +219,11 @@ def main():
     ap.add_argument("--product", default="FM-1_900")
     ap.add_argument("--key", type=lambda s: int(s, 0), default=KEY)
     ap.add_argument("--sdk", type=Path, help="JieLi AC79 SDK checkout (default: $AC79_SDK)")
+    ap.add_argument("--board", choices=sorted(BOARDS), default="fm1")
     a = ap.parse_args()
     global SDK
     SDK = a.sdk
-    pkg = ufw(flash_image(a.app.read_bytes(), a.key), a.ota.read_bytes(), a.product)
+    pkg = ufw(flash_image(a.app.read_bytes(), a.key, a.board), a.ota.read_bytes(), a.product, BOARDS[a.board][2])
     a.out.write_bytes(pkg)
     print(f"package {a.out}: {len(pkg)} B, identity {a.product}, chip key {a.key:#06x}")
 

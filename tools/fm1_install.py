@@ -13,6 +13,12 @@ the FM-1 restarts and the installed identity is checked.
   fm1_install.py FM-1.fwsc            (the official V15 file: back to the stock firmware)
   fm1_install.py --info [--port NAME]
 
+The M-VAVE SMK-37 Pro / Elite (the FM-1's chip and update path, another panel)
+too: its packages carry 36 interleave blocks (the stock V016's) instead of 20, and its
+port is named "SMK-37 Pro ..." (fm1-to-smk37 docs/02-update-and-recovery.md section 2,
+https://github.com/genkigenki/fm1-to-smk37, CC BY-NC 4.0: facts only). A package goes
+only to its own model (an FM-1 package never to an SMK, nor a Pro's to an Elite).
+
 If the FM-1 is still in update mode (an earlier install was cut off), the
 install finishes the write. Needs mido with python-rtmidi.
 
@@ -32,11 +38,12 @@ UPGRADE = bytes([0xF0, 0x22, 0x24, 0x35, 0x7F, 0xF7])
 FINISH_CHECK, FINISH_WRITE = 0xE0000000, 0xF0000000
 MAXDATA = 512
 BLOCKS, BLK, KEEP = 20, 0x30, 0x2F
+BLOCKS_LONG = 36                      # the SMK-37's packages (stock V016 and builds for it): 36 blocks
 LOADER_MARK = b"FELUCCA-LOADER-1"
 # the unmodified official FM-1 V15 (FM-1.fwsc from M-VAVE): returning to it is allowed without --force,
 # as Felucca's web installer does
 STOCK_V15_SHA256 = "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
-PORT_RE = re.compile(r"fm-1|felucca|ota|composite|sinco|usb-midi", re.I)   # never probe other gear
+PORT_RE = re.compile(r"fm-1|felucca|ota|composite|sinco|usb-midi|smk|mke", re.I)   # never probe other gear
 
 # seconds; the tests shorten them
 DELAY = {"open": 0.3, "start": 2.0, "reply": 0.01, "loader": 3.0, "reboot": 3.0, "retry": 1.0,
@@ -121,19 +128,26 @@ def parse_identity(pkt):
 
 # --------------------------------------------------------------- package ---
 
+def blocks_of(raw):
+    """the interleave blocks: 36 when the 21st to the 36th marker are all unused (0x7D, the SMK-37's packages), else 20"""
+    if len(raw) >= BLOCKS_LONG * BLK and all(raw[i * BLK + KEEP] == 0x7D for i in range(BLOCKS, BLOCKS_LONG)):
+        return BLOCKS_LONG
+    return BLOCKS
+
+
 def product_of(raw):
-    """the package identity ("FM-1_906"): one marker byte after each of the first 20 blocks"""
+    """the package identity ("FM-1_906"): one marker byte after each of the first 20 (or 36) blocks"""
     if len(raw) < BLOCKS * BLK:
         raise InstallError("badpkg", "not an FM-1 package (too short)")
-    return "".join(chr((m - i - 1) & 0xFF) for i in range(BLOCKS) if (m := raw[i * BLK + KEEP]) != 0x7D)
+    return "".join(chr((m - i - 1) & 0xFF) for i in range(blocks_of(raw)) if (m := raw[i * BLK + KEEP]) != 0x7D)
 
 
 def logical_image(raw):
-    """the image the device reads during an update: the package without the 20 marker bytes"""
-    out = bytearray()
-    for i in range(BLOCKS):
+    """the image the device reads during an update: the package without the 20 (or 36) marker bytes"""
+    out, n = bytearray(), blocks_of(raw)
+    for i in range(n):
         out += raw[i * BLK:i * BLK + KEEP]
-    return bytes(out + raw[BLOCKS * BLK:])
+    return bytes(out + raw[n * BLK:])
 
 
 def model_of(text):
